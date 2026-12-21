@@ -1,213 +1,258 @@
 #!/usr/bin/env python3
-"""Dec 21 pump.fun 6H paper sprint: tide-pool scalper.
+"""Tide-pool scalper for the Dec 21 pump.fun paper sprint.
 
-The guardrail wants a round trip of at least 0.01 SOL on
-twenty-plus coins with drawdown under half the stack, and
-the prize only counts above holding cash. So this edition
-trades small and often: eight berths, tickets near a tenth
-of a SOL, and entries only where a crowd is already
-witnessed (many wallets, buyers clearly ahead of sellers)
-but price has pulled back at least six percent from its
-local peak — buying the dip inside momentum, not the spike.
+Six hours of replay, ten SOL of paper money, and a guardrail
+that only counts an entry with a round trip on twenty-plus
+coins and drawdown under half the stack. Prizes need net
+PnL above simply holding cash, so the bot trades small,
+often, and only where other wallets have already shown up.
 
-Exits are mechanical: bank sixteen percent, cut eleven,
-leave after 360 slots, leave at graduation, and leave
-early if sellers take over while the position is under
-water. If the visited-coin count lags late in the run,
-the dip requirement relaxes so the twenty-coin guardrail
-is met by trading rather than by hoping. Deterministic:
-ties break by mint name, no clocks, no randomness.
+Entry rule, in plain words: a coin must have a witnessed
+crowd in the recent tape (at least seven distinct wallets,
+buyers spending well over sellers), a bonding curve with
+some real SOL in it, and a price that has slipped at least
+six percent below its local peak. That is buying a dip
+inside witnessed momentum instead of chasing the spike.
+
+Exit rule: bank a sixteen percent gain, cut an eleven
+percent loss, leave after 360 slots whatever happens,
+leave when the curve completes, and bail early when
+sellers seize the tape while we are under water. Eight
+berths keep turnover high; tickets sit near a tenth of a
+SOL. Late in the run, if too few coins have been visited,
+the dip requirement relaxes so the guardrail is met by
+trading rather than by hoping. Everything is deterministic:
+no clocks, no randomness, ties broken by mint name.
 """
 
 import json
 import sys
 from collections import deque
 
-LAMPORTS = 1_000_000_000
-WINDOW = 180
-BERTHS = 8
-TICKET_SOL = 0.09
-TAKE = 1.16
-CUT = 0.89
-MAX_AGE = 360
+ONE_SOL = 1_000_000_000
+TAPE_SPAN = 180
+MAX_HELD = 8
+TICKET = 0.09
+BANK_AT = 1.16
+CUT_AT = 0.89
+HOLD_SLOTS = 360
 
 
-class Mint:
-    __slots__ = ("tape", "price", "peak", "curve", "done")
+class Coin:
+    """Recent tape plus the latest marks for one mint."""
+
+    __slots__ = ("tape", "mark", "high", "curve_sol", "finished")
 
     def __init__(self):
         self.tape = deque()
-        self.price = 0.0
-        self.peak = 0.0
-        self.curve = 0.0
-        self.done = False
+        self.mark = 0.0
+        self.high = 0.0
+        self.curve_sol = 0.0
+        self.finished = False
 
-    def record(self, slot, is_buy, sol, wallet):
-        self.tape.append((slot, is_buy, sol, wallet))
-        while self.tape and self.tape[0][0] < slot - WINDOW:
+    def note_trade(self, slot, bought, sol, wallet):
+        self.tape.append((slot, bought, sol, wallet))
+        while self.tape and self.tape[0][0] < slot - TAPE_SPAN:
             self.tape.popleft()
 
     def crowd(self):
-        wallets, bought, sold = set(), 0.0, 0.0
-        for _s, is_buy, sol, wallet in self.tape:
-            if is_buy:
+        wallets = set()
+        inflow = 0.0
+        outflow = 0.0
+        for _slot, bought, sol, wallet in self.tape:
+            if bought:
                 wallets.add(wallet)
-                bought += sol
+                inflow += sol
             else:
-                sold += sol
-        return len(self.tape), len(wallets), bought, sold
+                outflow += sol
+        return len(self.tape), len(wallets), inflow, outflow
 
 
-def price_of(sol_side, token_side):
-    return sol_side / token_side if token_side else 0.0
+def spot_price(sol_side, token_side):
+    if not token_side:
+        return 0.0
+    return sol_side / token_side
 
 
-class TidePool:
+class Scalper:
     def __init__(self):
-        self.mints = {}
-        self.basis = {}
-        self.born = {}
-        self.pending_buy = set()
-        self.pending_sell = set()
-        self.visited = set()
-        self.serial = 0
+        self.coins = {}
+        self.entry_mark = {}
+        self.entry_slot = {}
+        self.buy_in_flight = set()
+        self.sell_in_flight = set()
+        self.round_tripped = set()
+        self.counter = 0
 
-    def mint(self, name):
-        return self.mints.setdefault(name, Mint())
+    def coin(self, mint):
+        found = self.coins.get(mint)
+        if found is None:
+            found = Coin()
+            self.coins[mint] = found
+        return found
 
-    def absorb(self, batch):
+    def ingest(self, batch):
         slot = batch["slot"]
-        for ev in batch.get("events", []):
-            name = ev.get("mint")
-            if not name:
+        for event in batch.get("events", []):
+            mint = event.get("mint")
+            if not mint:
                 continue
-            m = self.mint(name)
-            if ev.get("event") == "CompleteEvent":
-                m.done = True
-            elif ev.get("event") == "TradeEvent":
-                m.record(slot, bool(ev["is_buy"]),
-                         int(ev["sol_amount"]) / LAMPORTS,
-                         ev.get("user", ""))
-                m.price = price_of(int(ev["virtual_sol_reserves"]),
-                                   int(ev["virtual_token_reserves"]))
-                m.curve = int(ev["real_sol_reserves"]) / LAMPORTS
-                m.peak = max(m.peak, m.price)
+            coin = self.coin(mint)
+            kind = event.get("event")
+            if kind == "CompleteEvent":
+                coin.finished = True
+            elif kind == "TradeEvent":
+                coin.note_trade(
+                    slot,
+                    bool(event["is_buy"]),
+                    int(event["sol_amount"]) / ONE_SOL,
+                    event.get("user", ""),
+                )
+                coin.mark = spot_price(
+                    int(event["virtual_sol_reserves"]),
+                    int(event["virtual_token_reserves"]),
+                )
+                coin.curve_sol = int(event["real_sol_reserves"]) / ONE_SOL
+                if coin.mark > coin.high:
+                    coin.high = coin.mark
         for mark in batch.get("marks", []):
-            m = self.mint(mark["mint"])
-            fresh = price_of(int(mark["virtual_quote_reserves"]),
-                             int(mark["virtual_token_reserves"]))
+            coin = self.coin(mark["mint"])
+            fresh = spot_price(
+                int(mark["virtual_quote_reserves"]),
+                int(mark["virtual_token_reserves"]),
+            )
             if fresh > 0:
-                m.price = fresh
-                m.peak = max(m.peak, fresh)
-            m.curve = int(mark["real_quote_reserves"]) / LAMPORTS
+                coin.mark = fresh
+                if fresh > coin.high:
+                    coin.high = fresh
+            coin.curve_sol = int(mark["real_quote_reserves"]) / ONE_SOL
         for fill in batch.get("fills", []):
-            self.absorb_fill(fill)
+            self.ingest_fill(fill)
 
-    def absorb_fill(self, fill):
-        name, filled = fill["mint"], fill["status"] == "filled"
+    def ingest_fill(self, fill):
+        mint = fill["mint"]
+        filled = fill["status"] == "filled"
         if fill["side"] == "buy":
-            self.pending_buy.discard(name)
+            self.buy_in_flight.discard(mint)
             if filled:
-                self.visited.add(name)
+                self.round_tripped.add(mint)
             else:
-                self.basis.pop(name, None)
-                self.born.pop(name, None)
+                self.entry_mark.pop(mint, None)
+                self.entry_slot.pop(mint, None)
         else:
-            self.pending_sell.discard(name)
+            self.sell_in_flight.discard(mint)
             if filled:
-                self.basis.pop(name, None)
-                self.born.pop(name, None)
+                self.entry_mark.pop(mint, None)
+                self.entry_slot.pop(mint, None)
 
-    def exit_due(self, name, slot):
-        m = self.mints.get(name)
-        age = slot - self.born.get(name, slot)
-        if age >= MAX_AGE or (m and m.done):
+    def should_exit(self, mint, slot):
+        coin = self.coins.get(mint)
+        held_for = slot - self.entry_slot.get(mint, slot)
+        if held_for >= HOLD_SLOTS:
             return True
-        basis = self.basis.get(name, 0.0)
-        if not m or basis <= 0 or m.price <= 0:
+        if coin is not None and coin.finished:
+            return True
+        basis = self.entry_mark.get(mint, 0.0)
+        if coin is None or basis <= 0 or coin.mark <= 0:
             return False
-        move = m.price / basis
-        if move >= TAKE or move <= CUT:
+        move = coin.mark / basis
+        if move >= BANK_AT or move <= CUT_AT:
             return True
-        if age > 100 and move < 1.0:
-            _t, _w, bought, sold = m.crowd()
-            return sold > bought * 1.2
+        if held_for > 100 and move < 1.0:
+            _n, _w, inflow, outflow = coin.crowd()
+            return outflow > inflow * 1.2
         return False
 
-    def shortlist(self, held, seq):
-        lagging = seq > 9000 and len(self.visited) < 17
-        dip_needed = 0.98 if lagging else 0.94
-        ranked = []
-        for name, m in self.mints.items():
-            if m.done or name in held or name in self.pending_buy:
+    def candidates(self, held, seq):
+        lagging = seq > 9000 and len(self.round_tripped) < 17
+        dip_ceiling = 0.98 if lagging else 0.94
+        scored = []
+        for mint, coin in self.coins.items():
+            if coin.finished or mint in held:
                 continue
-            if not 3.0 <= m.curve <= 60.0 or m.peak <= 0 or m.price <= 0:
+            if mint in self.buy_in_flight:
                 continue
-            if m.price > m.peak * dip_needed:
+            if not 3.0 <= coin.curve_sol <= 60.0:
                 continue
-            trades, wallets, bought, sold = m.crowd()
+            if coin.high <= 0 or coin.mark <= 0:
+                continue
+            if coin.mark > coin.high * dip_ceiling:
+                continue
+            trades, wallets, inflow, outflow = coin.crowd()
             if trades < 12 or wallets < 7:
                 continue
-            if bought < 1.6 * max(sold, 0.05):
+            if inflow < 1.6 * max(outflow, 0.05):
                 continue
-            ranked.append((-(wallets * bought / max(sold, 0.05)), name))
-        ranked.sort()
-        return [name for _score, name in ranked]
+            strength = wallets * inflow / max(outflow, 0.05)
+            scored.append((-strength, mint))
+        scored.sort()
+        return [mint for _strength, mint in scored]
 
     def decide(self, batch):
-        slot, seq = batch["slot"], batch["seq"]
+        slot = batch["slot"]
+        seq = batch["seq"]
         account = batch.get("account", {})
-        cash = int(account.get("cash_lamports", "0")) / LAMPORTS
+        cash = int(account.get("cash_lamports", "0")) / ONE_SOL
         held = {p["mint"]: p for p in account.get("positions", [])}
         orders = []
-        for name, pos in sorted(held.items()):
-            if name in self.pending_sell or int(pos["token_amount"]) <= 0:
+        for mint in sorted(held):
+            position = held[mint]
+            if mint in self.sell_in_flight:
                 continue
-            if self.exit_due(name, slot):
-                self.serial += 1
-                orders.append({"side": "sell",
-                               "client_id": f"s{self.serial}",
-                               "mint": name,
-                               "token_amount": pos["token_amount"],
-                               "max_slippage_bps": 1000})
-                self.pending_sell.add(name)
-        berths = BERTHS - len(held) - len(self.pending_buy)
-        for name in self.shortlist(held, seq):
+            if int(position["token_amount"]) <= 0:
+                continue
+            if not self.should_exit(mint, slot):
+                continue
+            self.counter += 1
+            orders.append({
+                "side": "sell",
+                "client_id": "s%d" % self.counter,
+                "mint": mint,
+                "token_amount": position["token_amount"],
+                "max_slippage_bps": 1000,
+            })
+            self.sell_in_flight.add(mint)
+        berths = MAX_HELD - len(held) - len(self.buy_in_flight)
+        for mint in self.candidates(held, seq):
             if berths <= 0 or len(orders) >= 16:
                 break
-            m = self.mints[name]
-            ticket = min(TICKET_SOL, m.curve * 0.004, cash * 0.06)
+            coin = self.coins[mint]
+            ticket = min(TICKET, coin.curve_sol * 0.004, cash * 0.06)
             if ticket < 0.02:
                 continue
-            self.serial += 1
-            orders.append({"side": "buy",
-                           "client_id": f"b{self.serial}",
-                           "mint": name,
-                           "quote_lamports": str(int(ticket * LAMPORTS)),
-                           "max_slippage_bps": 700})
-            self.pending_buy.add(name)
-            self.basis[name] = m.price
-            self.born[name] = slot
+            self.counter += 1
+            orders.append({
+                "side": "buy",
+                "client_id": "b%d" % self.counter,
+                "mint": mint,
+                "quote_lamports": str(int(ticket * ONE_SOL)),
+                "max_slippage_bps": 700,
+            })
+            self.buy_in_flight.add(mint)
+            self.entry_mark[mint] = coin.mark
+            self.entry_slot[mint] = slot
             cash -= ticket
             berths -= 1
         return {"type": "reply", "seq": seq, "orders": orders[:16]}
 
 
 def main():
-    pool = TidePool()
+    scalper = Scalper()
     for raw in sys.stdin:
-        raw = raw.strip()
-        if not raw:
+        line = raw.strip()
+        if not line:
             continue
         try:
-            msg = json.loads(raw)
+            message = json.loads(line)
         except ValueError:
             continue
-        if msg.get("type") == "batch":
-            pool.absorb(msg)
-            sys.stdout.write(json.dumps(pool.decide(msg)) + "\n")
+        kind = message.get("type")
+        if kind == "batch":
+            scalper.ingest(message)
+            reply = scalper.decide(message)
+            sys.stdout.write(json.dumps(reply) + "\n")
             sys.stdout.flush()
-        elif msg.get("type") == "done":
+        elif kind == "done":
             break
 
 
